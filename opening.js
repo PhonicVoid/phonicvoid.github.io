@@ -14,6 +14,27 @@
    把已经立回原位的首屏逐段揭开。不再把吸入曲线倒着播 ——
    反着吸会把标题拧成一团，而且 p>.5 那半程首屏是全隐的，
    中段会露一大块只剩洞的空屏。回滚时长也压到 0.62s，滚一下就走。
+
+   v62 洞的退场：标题进洞之后整颗洞收掉（--hole-out），作品页落位时
+   不再靠一块会淡回去的实底去「盖」洞。以前盖布在 p=1 淡回透明，
+   洞会整颗亮回来，于是「内容上来了，洞却没消失」。现在洞只属于首屏，
+   回滚时在幕布压成实底的同一下再点回来。
+
+   v63 视觉打磨：洞不是「关灯」，是朝观众涨出去再熄灭（--hole-grow），
+   镜头跟着标题一起穿过视界；作品页等首屏退干净再起身，标题与三张卡
+   各自晚半拍落位，页顶留一层天光，落位后不是一块死黑。
+
+   v65 性能：过场里逐字/分组的 filter:blur 全部摘掉（每个字一张滤镜面、
+   还要随 scale 每帧重糊，是 2.5K/1.5x 上最大的一笔单帧开销）；
+   环画布不再一颗粒子建一条渐变，后段空了不再每帧清屏；
+   GL / 星尘画布 DPR 收到 1.5，主页面不再常驻全屏 brightness 滤镜。
+
+   v66 两处回归修复：
+   - 标题不再整行糊：v65 从 p≈0.03 就给每个字挂固定 1.4px 的 blur，
+     读成「失焦淡出」。吸入感本来就由拉伸 + 螺旋 + 淡出承担，现在字一直是锐的。
+   - 多余的圆：潮汐环以前画在 1.0R，静止态那条实边在 1.072R，一滚起来
+     洞外就并排多出一条细圆。现在照抄 script.js 公开的 __PV_RING_R，
+     同一条环只是从星尘画布交接给潮汐画布，不新生第二圈。
    ================================================================ */
 (function () {
   "use strict";
@@ -22,6 +43,8 @@
   if (!canvas) return;
   var ctx = canvas.getContext("2d");
   if (!ctx) return;
+  /* 画布是否还留着上一帧的内容：用来避免“已经空了还每帧清屏” */
+  var wasDrawn = false;
   var mq = window.matchMedia("(prefers-reduced-motion: reduce)");
   if (mq.matches) return;
 
@@ -50,11 +73,16 @@
   var active = false, raf = 0, last = 0;
   var FLIP_MS = 1900;
   var RETURN_MS = 620;                     /* 回滚：一滚就走完，不再陪着进场的 1.9s */
+  /* 洞退场时的放大倍率：CSS 的 .void-hole 用同一个数（1 + --hole-grow*0.32），
+     画布上的实边也按它放大 —— 改这里就要同步改 styles.css 里那条 transform */
+  var HOLE_IMPLODE = 0.32;
   var returning = false;                   /* 这一次 flip 是不是「回首页」 */
   var returnFrom = 0;                      /* 回滚起手时作品页离视口顶多远（滚深了就多落一段） */
   var flip = null;
   var lastHeroQ = -1;                      /* 上一帧写过的字形进度，避免末段重复写 17 个元素 */
   var hole = { x: 0, y: 0, r: 0 };
+  var holeOutCache = "";                   /* 上一次写进 --hole-out 的值，避免每帧重写 */
+  var holeGrowCache = "";                  /* 洞朝观众胀出去的进度（只在过场里写） */
 
   var heroGlyphs = [];   /* 标题逐字 */
   var heroGroups = [];   /* 胶囊 / 说明 / 按钮 / 信任行 */
@@ -169,6 +197,10 @@
         var deep = clamp((y / H - 1.08) / 0.40, 0, 1);
         if (deep > 0) setVeil(deep * 0.985);
       }
+    } else {
+      /* 拖滚动条停在首屏半途：洞跟着标题一起被吃。过了半屏就收掉 ——
+         否则从作品页往回拖一点，洞会从作品页的字缝里透出来 */
+      setHoleOut(sstep(0.32, 0.62, y / H));
     }
   }
 
@@ -259,9 +291,34 @@
     });
   }
 
+  /* 洞自己退场的进度（0 在、1 不在）。写在根上，由 .void-hole 的 opacity 吃。
+     以前是拿作品页的实底去盖洞：洞一直活着，只是被一块会淡回去的底色挡了一下，
+     落到作品页时整颗洞又「亮」回来。现在标题被吃掉之后洞就整颗收掉，
+     作品页落位时不会再和标题抢。 */
+  function setHoleOut(x) {
+    var s = clamp(x, 0, 1).toFixed(3);
+    if (holeOutCache === s) return;
+    holeOutCache = s;
+    root.style.setProperty("--hole-out", s);
+    /* 同一份进度给 script.js 的星尘环：那颗环画在另一张画布上，
+       不吃 --hole-out，必须用同一个数把它一起收掉，否则贴图没了还留一圈描边 */
+    window.__PV_HOLE_OUT = +s;
+  }
+
+  /* 洞朝镜头胀出去的进度。和 --hole-out 分开：自由拖滚动条只让洞淡掉，
+     不放大（星尘画布上那圈环吃的是 --hole-out，不会跟着涨）。 */
+  function setHoleGrow(x) {
+    var s = clamp(x, 0, 1).toFixed(3);
+    if (holeGrowCache === s) return;
+    holeGrowCache = s;
+    root.style.setProperty("--hole-grow", s);
+    /* 画布的实边吃同一份数：回滚时贴图不放大，环也不能自己涨 */
+    window.__PV_HOLE_GROW = +s;
+  }
+
   function applyStatic() {
     if (state === "idle") {
-      resetHero(); resetWorks(); setVeil(0);
+      resetHero(); resetWorks(); setVeil(0); setHoleOut(0); setHoleGrow(0);
     } else if (state === "done") {
       resetWorks();
       for (var i = 0; i < heroGlyphs.length; i++) {
@@ -277,11 +334,11 @@
         el.style.filter = "";
       }
       if (heroScene) heroScene.style.visibility = "hidden";
-      /* 落位后洞要留在作品页后面当背景（v56 的设计），不能再压一层 veil：
-         以前这里写 1，从「看看作品」CTA 直接落页时（没有后续 scroll 事件
-         把 veil 重新归零），洞会被整片黑罩住 —— 同一页，滚轮进来有洞，
-         点按钮进来没有。这里统一成 0，两条路径一致 */
+      /* 作品页落位后洞整颗退场：作品页是一张新的底片，洞只属于首屏。
+         回首页时由 applyReturn 在幕布压成实底的那一下再点回来 */
+      setHoleOut(1);
       setVeil(0);
+      setHoleGrow(0);
     }
   }
 
@@ -537,6 +594,9 @@
       if (heroBody) heroBody.style.opacity = "";
       root.style.setProperty("--works-bg", "0");
     }
+    /* 洞已经不可见，把缩放也归零：否则这张 fixed 层会一直按 1.32 倍
+       铺在视口外，白占一块全屏合成 */
+    if (at >= 0.5) setHoleGrow(0);
     /* 终态补完再退出回滚模式：上面的 apply(0) 还要按幕布落完的位置收尾 */
     returning = false;
     if (skirt) skirt.style.display = "none";
@@ -570,7 +630,7 @@
 
   /* ---------- 首屏：潮汐撕扯 + 螺旋进洞 ---------- */
   function applyHero(q) {
-    var i, g, u, r0, a0, r, a, x, y, dx, dy, th, sx, sy, blur, op;
+    var i, g, u, r0, a0, r, a, x, y, dx, dy, th, sx, sy, op;
     for (i = 0; i < heroGlyphs.length; i++) {
       g = heroGlyphs[i];
       r0 = Math.hypot(g.x - hole.x, g.y - hole.y);
@@ -591,15 +651,21 @@
       th = a * 180 / Math.PI;
       sx = (1 - 0.34 * u) * (1 - 0.82 * u * u);
       sy = (1 + 1.9 * u) * (1 - 0.82 * u * u);
-      blur = u * u * 3.2;
-      /* 在字还没挤到洞心之前就淡掉：宁可“被吸淡”，也不要 13 个字叠成一团白色条码 */
+      /* v65：不再逐字挂 filter:blur。每个字一个滤镜面，还要随 scale 每帧重糊一次，
+         2.5K/1.5x 冷启动时一排 14 个字就是 14 次重光栅 —— 过场里最大的单笔开销。
+         拉长 + 螺旋 + 提前淡出已经能读成“被吸散”，糊掉的那点柔边肉眼留不住。 */
+      /* v66：整行不再挂固定 1.4px 的 blur。
+         v65 从 p≈0.03 就给每个字糊一层，肉眼读成「整行失焦淡出」，
+         不是「被吸走」——用户一眼就看出来了。v64 的 blur 曲线在可见区间里
+         其实只有 0.1–0.5px（等于没糊），真正让人读出吸入感的是拉伸 + 螺旋 + 淡出。
+         所以这里干脆不挂滤镜：字一直是锐的，靠变形进洞。 */
       op = 1 - sstep(0.04, 0.40, u);
       g.el.style.transform =
         "translate3d(" + dx.toFixed(2) + "px," + dy.toFixed(2) + "px,0) " +
         "rotate(" + th.toFixed(2) + "deg) scale(" + sx.toFixed(3) + "," + sy.toFixed(3) + ") " +
         "rotate(" + (-th).toFixed(2) + "deg)";
       g.el.style.opacity = op.toFixed(3);
-      g.el.style.filter = blur > 0.05 ? "blur(" + blur.toFixed(2) + "px)" : "";
+      if (g.el.style.filter) g.el.style.filter = "";
     }
 
     for (i = 0; i < heroGroups.length; i++) {
@@ -615,13 +681,14 @@
       dx = x - g.x;
       dy = y - g.y;
       var sc = 1 - 0.92 * u;
-      blur = u * u * 4.0;
+      /* 同上：分组也不再逐帧写 blur —— 四个组各是一整块（胶囊/说明/按钮/信任行），
+         每帧重建滤镜面的代价比逐字还高 */
       op = 1 - sstep(0.06, 0.46, u);
       g.el.style.transform =
         "translate3d(" + dx.toFixed(2) + "px," + dy.toFixed(2) + "px,0) " +
         "rotate(" + (u * 7).toFixed(2) + "deg) scale(" + sc.toFixed(3) + ")";
       g.el.style.opacity = op.toFixed(3);
-      g.el.style.filter = blur > 0.05 ? "blur(" + blur.toFixed(2) + "px)" : "";
+      if (g.el.style.filter) g.el.style.filter = "";
     }
     root.style.setProperty("--tmask", sstep(0.02, 0.12, p).toFixed(3));
   }
@@ -672,15 +739,34 @@
       worksHead.el.style.opacity = "";
       worksHead.el.style.filter = "";
     }
+    /* 作品页不是一块铁板：标题先坐实，三张卡依次晚半拍、各自再走完
+       最后二三十像素。整页还在上升时看不出来，真正「落位」的那一下
+       才有重量 —— 否则四块内容是焊在同一张图上的。 */
+    var hs = smooth(clamp((p - 0.30) / 0.36, 0, 1));
+    if (worksHead && hs < 0.999) {
+      worksHead.el.style.transform =
+        "translate3d(0," + ((1 - hs) * 24).toFixed(2) + "px,0)";
+    }
+    for (i = 0; i < worksCards.length; i++) {
+      var cs = smooth(clamp((p - (0.37 + i * 0.035)) / 0.34, 0, 1));
+      if (cs < 0.999) {
+        worksCards[i].el.style.transform =
+          "translate3d(0," + ((1 - cs) * (34 + i * 6)).toFixed(2) + "px,0)";
+      }
+    }
     if (worksScene) {
-      /* 标题被吸的同一段，作品页就得从下面露头：
-         位移从 p=0 就起步，p=.3 时作品头已接近视口底边，
-         不再等标题吸完才托；opacity 比位移更早到位，露出的部分先变实。 */
-      var riseS = smooth(clamp(p / 0.80, 0, 1));
+      /* 先让首屏退干净，新页再起身：p=.10 之前作品页压在屏幕外不动，
+         等标题基本散尽（p≈.3）它才刚到下沿。以前从 p=0 就同步升，
+         中段两页的字挤在同一屏里（按钮和作品标题只隔 150px）。
+         整体仍在 p=.80 落位，洞收干净（p=.50）时页面正走到下半屏。 */
+      var riseS = smooth(clamp((p - 0.10) / 0.70, 0, 1));
       var rise = (1 - riseS) * (H + 80);
-      var showS = smooth(clamp(p / 0.26, 0, 1));
       worksScene.style.transform = "translate3d(0," + rise.toFixed(2) + "px,0)";
-      worksScene.style.opacity = showS.toFixed(3);
+      /* v65：不再给整页写 opacity。原来的 0→1 在前 0.26 段完成，
+         而那时作品页整个压在视口下方（top 从 H+80 只走到 849），
+         淡入根本不在画面里；但 opacity<1 会让 1707×1067 的整页
+         单独开一张离屏面，是过场里最贵的一层。去掉后画面完全一致 */
+      if (worksScene.style.opacity) worksScene.style.opacity = "";
       /* 不要再给整页加 filter:blur——那是 1700×1067 的整层，2.5K/1.5x 下每帧要重糊 570 万像素，
          进场中段直接掉到十几帧；页面从下面升起时本来就在动，肉眼看不出少了这层模糊 */
       if (worksScene.style.filter) worksScene.style.filter = "";
@@ -738,9 +824,16 @@
        首屏本体不露头，也就不会从半透明的页面上透出两层字。 */
     var ink = smooth(clamp(r / 0.10, 0, 1));
     root.style.setProperty("--works-bg", ink.toFixed(3));
+    /* 幕布压成实底的同一下，洞在后面点回来：这一步被实底完全盖住，
+       等幕布往下落、首屏露出来时，洞里已经有那颗洞了。
+       反着写（先让幕布落、再点洞）会在首屏顶上闪一颗没洞的黑块。
+       不能在 ink 半透明时就跟着淡回来 —— 那样幕布上会浮出一层洞的虚影。 */
+    setHoleOut(ink > 0.995 ? 0 : 1);
+    setHoleGrow(0);
     /* 幕布整块下落：从它此刻的位置一路落到屏幕下方，滚深时多走的
-       那一段也补齐，落完一定整块离开视口 */
-    var slide = easeOut(clamp((r - 0.05) / 0.88, 0, 1));
+       那一段也补齐，落完一定整块离开视口。起手要等实底铺满（r=.10）：
+       洞还没点回来，提前落会把「没有洞的首屏」先露出来 */
+    var slide = easeOut(clamp((r - 0.10) / 0.83, 0, 1));
     if (worksScene) {
       var span = Math.max(H + 60, H + 60 - returnFrom);
       worksScene.style.transform =
@@ -788,13 +881,17 @@
     }
     applyWorks(pre, erupt);
     syncNav(v < 0.5 ? 0 : 1);
-    /* 卡片落位后把作品页收成实底：洞的固定圆盘不会一直挂在作品标题后面。
-       最后 10% 再把实底交还给透明 —— 静止的作品页本来就透出洞，
-       不提前淡掉的话，落位那一帧洞会突然「亮」回来。 */
-    var worksBg = smooth(clamp((v - 0.72) / 0.20, 0, 1)) *
-      (1 - smooth(clamp((v - 0.90) / 0.10, 0, 1)));
-    root.style.setProperty("--works-bg", worksBg.toFixed(3));
-    /* 洞不靠全屏 veil 压暗：作品页与洞共处一屏，卡片从洞里长出来 */
+    /* 标题进洞之后，洞自己收掉：作品页是一张干净的页，不再拿实底去「盖」
+       一颗永远活着的洞 —— 盖不住的那一下（p≈1 底色淡回去）洞会整颗亮回来。
+       p=.32 起手，正好接上标题最后几笔散尽；p=.52 收干净，作品标题升到洞口时
+       那里已经只剩底色。 */
+    setHoleOut(sstep(0.33, 0.50, v));
+    /* 同一段里整颗洞朝镜头胀出去：镜头不是停在原地看着它关灯，
+       而是跟着标题一起穿过视界。作品页从下面升上来时，两边正好交割 */
+    setHoleGrow(sstep(0.33, 0.50, v));
+    root.style.setProperty("--works-bg", "0");
+    /* 洞不靠全屏 veil 压暗：退场由 --hole-out 自己完成，
+       作品页全程是透明的一层，压在洞上但不替洞做黑底 */
     setVeil(0);
     /* 作品页从过渡一开始就停在它正常的滚动位置；首屏是 fixed 的，所以画面不跳。
        但旧自由滚动会在 y=H 把首屏整块标成 hidden、并把它停在最后一帧的缩小态。
@@ -812,7 +909,9 @@
   /* ---------- 视界粒子：吸进去 / 吐出来 ---------- */
   function initParts() {
     parts = [];
-    for (var i = 0; i < 150; i++) {
+    /* 150 → 84：粒子是 1px 级的短划痕，密度减四成肉眼看不出，
+       但每帧少建 66 个渐变、少 132 次路径，2.5K/1.5x 下这是实打实的几毫秒 */
+    for (var i = 0; i < 84; i++) {
       parts.push({
         a: Math.random() * Math.PI * 2,
         f: 0.12 + Math.random() * 0.88,
@@ -846,8 +945,8 @@
 
   function tidalRingPath(hx, hy, R, t) {
     ctx.beginPath();
-    for (var i = 0; i <= 96; i++) {
-      var th = i / 96 * Math.PI * 2;
+    for (var i = 0; i <= 72; i++) {
+      var th = i / 72 * Math.PI * 2;
       var rr = R * (1 + 0.0032 * Math.sin(th * 3 + 1.15) +
         0.0018 * Math.sin(th * 7 - 0.6 + t * 0.05));
       var x = hx + Math.cos(th) * rr, y = hy + Math.sin(th) * rr;
@@ -857,50 +956,67 @@
   }
 
   function draw(v) {
+    var vis = (v <= 0.002 || v >= 0.998) ? 0 :
+      sstep(0.01, 0.09, v) * (1 - sstep(0.33, 0.50, v));
+    if (vis <= 0.002) {
+      /* 只在“上一帧确实画过”时清一次：过场后半段洞里已经空了，
+         还每帧清一块 1707×1067 的画布，等于白烧一遍全屏填充 */
+      if (wasDrawn) { ctx.clearRect(0, 0, W, H); wasDrawn = false; }
+      return;
+    }
     ctx.clearRect(0, 0, W, H);
-    if (v <= 0.002 || v >= 0.998) return;
-    var vis = sstep(0.01, 0.09, v) * (1 - sstep(0.72, 0.94, v));
-    if (vis <= 0.002) return;
+    wasDrawn = true;
     /* 粒子比环早退：作品页上来之后，满屏的短划痕会读成雨丝 / 脏点，
        洞和环可以留，尘埃不该盖在新页面上 */
-    var partVis = vis * (1 - sstep(0.55, 0.80, v));
+    var partVis = vis * (1 - sstep(0.26, 0.44, v));
     if (partVis <= 0.002) partVis = 0;
     var hx = hole.x, hy = hole.y, hr = hole.r;
+    /* 贴图整颗在 --hole-grow 里按同一倍率放大；画布的实边必须跟着长，
+       否则洞胀出去了，那圈 1px 还留在原地。不能在这里按 v 重算 ——
+       回滚时贴图不放大，按 v 算会给出一圈错位的环 */
+    hr *= 1 + HOLE_IMPLODE * (window.__PV_HOLE_GROW || 0);
     var conv = 1 - Math.abs(v - 0.5) * 2;      /* 1 在两端，0 在全闭 */
     var t = performance.now() * 0.001;
     var i, pt, rr, ang, x, y, a0, x0, y0, alpha, plane;
+    /* v66：实边半径必须和静止时那圈完全重合。
+       静止态光子环由 script.js 的星尘画布画在 1.042R，这里以前画在 1.0R —— 一滚起来
+       两条半径只差 7px 的细线并排挂在洞外，正是「多余的圆」。
+       script.js 每帧把那条环的实际半径写在 __PV_RING_R 上，直接照抄它的数。 */
+    var rRim = (window.__PV_RING_R || hole.r * 1.042) *
+      (1 + HOLE_IMPLODE * (window.__PV_HOLE_GROW || 0));
 
     ctx.save();
     ctx.globalCompositeOperation = "lighter";
 
-    /* 贴着视界的窄辉光：只铺到 1.32R。v56 的 0.78–1.55 宽渐变
-       在 1440 上是一颗奶白球，把洞的硬边整个洗掉 */
-    var ringG = ctx.createRadialGradient(hx, hy, hr * 1.02, hx, hy, hr * 1.36);
+    /* 贴着视界的窄辉光：从实边外侧铺到 1.42R，与星尘环的 0.985–1.30R 同一条带。
+       v56 的 0.78–1.55 宽渐变在 1440 上是一颗奶白球，把洞的硬边整个洗掉 */
+    var ringG = ctx.createRadialGradient(hx, hy, rRim * 0.98, hx, hy, rRim * 1.36);
     ringG.addColorStop(0, "rgba(188,220,250," + (0.10 * vis).toFixed(3) + ")");
     ringG.addColorStop(0.35, "rgba(160,200,240," + (0.035 * vis).toFixed(3) + ")");
     ringG.addColorStop(1, "rgba(140,180,220,0)");
     ctx.fillStyle = ringG;
     ctx.beginPath();
-    ctx.arc(hx, hy, hr * 1.36, 0, Math.PI * 2);
+    ctx.arc(hx, hy, rRim * 1.36, 0, Math.PI * 2);
     ctx.fill();
 
     /* 光子球回波不再画一条同心细线：两条线并排就是“描边” */
-    /* 实边：芯锐、外柔，亮度沿角度走多普勒。
-       半径必须压在静止时那圈实边上（就是 hr）：1.042 会落在实边与外侧光晕
-       之间的暗缝里，屏幕上看就是洞外又多出一圈细圆。 */
-    ctx.strokeStyle = tidalRingGrad(hx, hy, 0.16 * vis, t);
-    ctx.lineWidth = 3.2;
-    tidalRingPath(hx, hy, hr * 1.0, t);
-    ctx.stroke();
+    /* 实边：芯锐、外柔，亮度沿角度走多普勒，半径压在静止时那圈实边上（1.042R）。
+       v65：一条路径、一张 conic 渐变，描两遍。
+       原先粗细两道各建一次 48 档 conic + 各走一遍 96 段路径，等于同一圈算四遍；
+       亮度比 0.16/0.60 交给 globalAlpha，像素结果一致 */
+    tidalRingPath(hx, hy, rRim, t);
     ctx.strokeStyle = tidalRingGrad(hx, hy, 0.60 * vis, t);
+    ctx.globalAlpha = 0.267;
+    ctx.lineWidth = 3.2;
+    ctx.stroke();
+    ctx.globalAlpha = 1;
     ctx.lineWidth = 0.95;
-    tidalRingPath(hx, hy, hr * 1.0, t);
     ctx.stroke();
 
     /* 热点：过渡里比静止时走得快一点，读成“被搅起来的一勺物质” */
     var ha = 2.1 + t * 0.32;
     var hdopp = 0.30 + 0.70 * Math.max(0, Math.cos((ha - 3.40) * 1.30));
-    var hR = hr * 1.0;
+    var hR = rRim;
     var hpx = hx + Math.cos(ha) * hR, hpy = hy + Math.sin(ha) * hR;
     var hg = ctx.createRadialGradient(hpx, hpy, 0, hpx, hpy, hR * 0.11);
     hg.addColorStop(0, "rgba(232,247,255," + (0.34 * vis * hdopp).toFixed(3) + ")");
@@ -934,13 +1050,12 @@
       alpha = partVis * pt.o * (0.25 + 0.75 * conv) * 0.9;
       /* 视界里面不画：暗盘上出现会动的白点，读成坏点 */
       var pr = Math.hypot(x - hx, y - hy);
-      var rim = sstep(hr * 0.99, hr * 1.12, pr);
+      var rim = sstep(rRim * 0.99, rRim * 1.12, pr);
       if (rim <= 0.01) continue;
       alpha *= rim;
-      var g = ctx.createLinearGradient(x0, y0, x, y);
-      g.addColorStop(0, "rgba(175,220,252,0)");
-      g.addColorStop(1, "rgba(175,220,252," + alpha.toFixed(3) + ")");
-      ctx.strokeStyle = g;
+      /* v65：不再一颗一颗建线性渐变。短划痕只有 1–2px，尾端渐隐根本看不出来，
+         单色半透明就够 —— 每帧省 84 个 createLinearGradient */
+      ctx.strokeStyle = "rgba(175,220,252," + (alpha * 0.62).toFixed(3) + ")";
       ctx.lineWidth = 0.6 + pt.w * 0.45;
       ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x, y); ctx.stroke();
       ctx.fillStyle = "rgba(188,228,255," + (alpha * 0.9).toFixed(3) + ")";

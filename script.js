@@ -1262,6 +1262,9 @@
       /* 环压在贴图光子环的内缘（贴图实测亮带在 1.03–1.13R）：
          画在 1.0R 会在亮带里面再套一个小圈，读成「在照片上描了个圆」 */
       R *= 1.042;
+      /* v66：把这条实边的实际半径公开出去。opening.js 的潮汐环以前按
+         1.0R 独立画一条，两条环只差 7px 并排挂着，看起来就是洞外多了个圆 */
+      window.__PV_RING_R = R;
       var cx = CX + parX, cy = CY + parY;
       /* 作品页落位后洞退成背景：环收一档，不再和标题抢；
          潮汐过渡的前半段交给 opening.js 的环，这里让位，末段再淡回来 */
@@ -1271,6 +1274,11 @@
         var tp = typeof window.__PV_TIDAL_P === "number" ? window.__PV_TIDAL_P : 0;
         base *= 0.14 + 0.86 * smoothstep(0.72, 0.96, tp);
       }
+      /* 洞整颗退场时，环也要跟着收：opening.js 把进度写在 __PV_HOLE_OUT 上。
+         作品页 / 答疑 / 页脚都不该再留一圈描边般的亮环（贴图已经淡没了，
+         只剩这颗环浮在标题后面，最扎眼） */
+      var ho = typeof window.__PV_HOLE_OUT === "number" ? window.__PV_HOLE_OUT : 0;
+      if (ho > 0.002) base *= 1 - clamp(ho, 0, 1);
       base *= 0.94 + 0.06 * Math.sin(tNow * 0.42);
       if (base <= 0.02) return;
       if (!ringLive) { ringLive = true; docEl.classList.add("horizon-live"); }
@@ -1408,7 +1416,9 @@
 
     var api = {
       resize: function () {
-        dpr = Math.min(window.devicePixelRatio || 1, 2);
+        /* v65：2 → 1.5。星尘是柔光点，1.5x 屏上 1.5 就是原生像素；
+           再往上只是 1.78 倍的填充量，看不出更细 */
+        dpr = Math.min(window.devicePixelRatio || 1, 1.5);
         W = window.innerWidth;
         H = window.innerHeight;
         canvas.width = Math.round(W * dpr);
@@ -1447,6 +1457,8 @@
         flow += (flowTarget - flow) * Math.min(1, dt * 4.5);
 
         CX = view.hx; CY = view.hy; HR = view.hr;
+        /* v66：潮汐环照抄的半径。放在每帧刷新，drawHorizon 提前 return 时也不会留旧值 */
+        window.__PV_RING_R = HR * cam.zoom * 1.042;
         px += (ptx - px) * 0.04;
         py += (pty - py) * 0.04;
 
@@ -1806,9 +1818,10 @@
       ok: ok,
       resize: function () {
         if (!ok) return;
-        /* 2.0 而不是 1.5：流场画布上有 1px 级的光子环细特征，
-           采样偏软整颗洞就「糊」，环亮度实测比静态贴图暗 13% */
-        dpr = Math.min(window.devicePixelRatio || 1, 2.0);
+        /* v65：2.0 → 1.5。这块画布画的就是黑洞本体，2.0 在 1.5x 屏上是超采样
+           （多 78% 像素换不来可见锐度）；取 1.5 与屏幕原生像素一一对应，
+           光子环那圈 1px 细特征仍然落在物理像素上，整层填充量少四成 */
+        dpr = Math.min(window.devicePixelRatio || 1, 1.5);
         var W = window.innerWidth, H = window.innerHeight;
         map = coverMap(W, H);
         var cw = Math.round(W * dpr), ch = Math.round(H * dpr);
@@ -2825,12 +2838,24 @@
   if (year) year.textContent = String(new Date().getFullYear());
 })();
 
+
 /* ============================================================
-   环境音（BGM 铺垫）开关
+   环境音（BGM 铺垫）：自动开声
    ------------------------------------------------------------
    音频本身已离线处理成 -30 LUFS 左右的底噪层，并带 10s 淡入 /
-   16s 淡出，这里只管三件事：平滑的音量斜坡、循环、状态记忆。
-   自动播放被浏览器拦截时，退化为「第一次交互后淡入」。
+   16s 淡出，这里只管三件事：开声时机、平滑的音量斜坡、状态记忆。
+
+   v69 自动播放分三步走，目标是「一开页就有声」：
+   1) 先按带声音的方式 play()。策略放行（媒体参与度够高，或用户
+      此前在本站点过）就直接出声音。
+   2) 被拦下 -> 用 muted 把文件起跑并预解码，界面切到「待开声」
+      （AMBIENT 胶囊轻微呼吸，不是静默失败）；同时挂一次性监听。
+   3) 第一次真正的用户激活（点击 / 按键 / 触摸）到来时立刻解除静音
+      并淡入 —— 从按下到出声是零等待，因为音频早就在转。
+
+   滚轮不算用户激活：实测 wheel 之后 play() 依旧 NotAllowedError，
+   所以「一滚就有声」在浏览器里做不到；能做的是让按钮自己说明
+   「点一下」，而不是让人以为这站压根没有音乐。
    ============================================================ */
 (function () {
   "use strict";
@@ -2861,6 +2886,13 @@
     btn.setAttribute("aria-label", on ? "关闭环境音" : "开启环境音");
   }
 
+  /* 待开声：胶囊呼吸一下，明确「点一下就有声音」 */
+  function armLook(on) {
+    var armedNow = !!on && want;
+    btn.classList.toggle("is-armed", armedNow);
+    btn.title = armedNow ? "浏览器拦下了自动播放，点一下就能开声" : "背景音乐";
+  }
+
   /* 音量斜坡：smoothstep 缓动，避免线性淡入带来的“推子感” */
   function fade(target, ms, done) {
     if (raf) { cancelAnimationFrame(raf); raf = 0; }
@@ -2882,17 +2914,20 @@
     raf = requestAnimationFrame(step);
   }
 
-  var GESTURES = ["pointerdown", "keydown", "click", "touchstart"];
+  var GESTURES = ["pointerdown", "pointerup", "keydown", "touchstart", "touchend", "click"];
 
-  function onGesture() {
+  function onGesture(e) {
+    /* 按钮自己的 click 会走 setOn；这里抢先去开声会被紧接着的点击切成「关」 */
+    if (e && e.target && btn.contains(e.target)) return;
+    if (!want) { stopArm(); return; }
     stopArm();
-    if (want) start();
+    start();
   }
   function arm() {
     if (armed) return;
     armed = true;
     for (var i = 0; i < GESTURES.length; i++) {
-      window.addEventListener(GESTURES[i], onGesture, { passive: true, once: true });
+      window.addEventListener(GESTURES[i], onGesture, { passive: true });
     }
   }
   function stopArm() {
@@ -2903,24 +2938,36 @@
     }
   }
 
+  function audible() {
+    armLook(false);
+    stopArm();
+    paint(true);
+    fade(BASE, FADE_IN);
+  }
+
   function start() {
+    armLook(false);
+    audio.muted = false;
     var p = null;
     try { p = audio.play(); } catch (e) { p = null; }
 
     if (p && typeof p.then === "function") {
-      p.then(function () {
-        paint(true);
-        stopArm();
-        fade(BASE, FADE_IN);
-      }).catch(function () {
-        /* 被自动播放策略拦下：保持界面为「关」，等第一次交互再来 */
-        paint(false);
-        if (want) arm();
-      });
+      p.then(function () { audible(); }).catch(function () { preRoll(); });
     } else {
-      paint(true);
-      fade(BASE, FADE_IN);
+      audible();
     }
+  }
+
+  /* 被自动播放策略拦下：先静音起跑（把文件解码好），等第一次激活再解除静音 */
+  function preRoll() {
+    if (!want) { paint(false); return; }
+    paint(false);
+    armLook(true);
+    audio.muted = true;
+    var q = null;
+    try { q = audio.play(); } catch (e) { q = null; }
+    if (q && typeof q.catch === "function") q.catch(function () {});
+    arm();
   }
 
   function setOn(next) {
@@ -2929,6 +2976,8 @@
     if (want) {
       start();
     } else {
+      armLook(false);
+      stopArm();
       paint(false);
       fade(0, FADE_OUT, function () { audio.pause(); });
     }
@@ -2936,6 +2985,12 @@
 
   btn.addEventListener("click", function () {
     setOn(btn.getAttribute("aria-pressed") !== "true");
+  });
+
+  /* 被策略按回去（静音起跑后解除静音失败会走到这里）：退回「待开声」 */
+  audio.addEventListener("pause", function () {
+    if (!want || document.hidden) return;
+    preRoll();
   });
 
   /* 切到后台就收声，回来再淡入：不占音频输出，也不会突然响起 */
@@ -2949,6 +3004,12 @@
 
   paint(false);
   if (want) start();
+
+  /* 页面首帧画完之后再预取音频（2.3MB，别和首屏抢带宽）：
+     这样等人真的点下去时，文件已经就位，解除静音是零等待 */
+  if (want) {
+    setTimeout(function () {
+      try { audio.preload = "auto"; } catch (e) {}
+    }, 1400);
+  }
 })();
-
-

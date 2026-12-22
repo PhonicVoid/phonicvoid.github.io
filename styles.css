@@ -86,6 +86,10 @@
   --sink: 0;
   --swallow: 0;
   --bite: 0;
+  /* 洞的退场进度：0 在、1 不在。由 opening.js 写（标题进洞后整颗收掉，
+     回首页时在幕布压成实底的同一下点回来）。自由滚动跟着滚动位置走，
+     prefers-reduced-motion 的降级路径恒为 0 */
+  --hole-out: 0;
   /* 吞咽热：开屏封面越过视界那一段（约 0.58–0.985）由脚本驱动，
      让热环 / 光子环 / 贴图一起「烧」起来 —— 停稳与静止时恒为 0 */
   --sear: 0;
@@ -185,10 +189,17 @@ main, .site-footer { position: relative; z-index: 1; }
   transform:
     translate3d(var(--plx, 0px), var(--ply, 0px), 0)
     scale(calc((1 + var(--sink, 0) * 0.03 + var(--eat, 0) * 0.05 + var(--swallow, 0) * 0.03 + var(--kick, 0) * 0.012 + var(--sear, 0) * 0.022) * var(--zoom, 1)));
-  /* --beam：多普勒增亮（迎面转来的那一侧更亮），只在镜头推近时出现 */
+  /* --beam：多普勒增亮（迎面转来的那一侧更亮），只在镜头推近时出现。
+     v65：brightness 只在开屏演出（html.intro-run）里挂，见下方覆盖规则 */
   filter: brightness(calc(1 + var(--eat, 0) * 0.07 + var(--feed, 0) * 0.06 + var(--kick, 0) * 0.035 + var(--sear, 0) * 0.10 + var(--beam, 0) * 0.10));
-  will-change: transform, filter;
+  will-change: transform;
 }
+
+/* v65：主页面不再常驻一条全屏滤镜。brightness() 的变量只有开屏演出在推，
+   静止时恒等于 1；挂着它等于每帧多做一次 2560×1600 的离屏合成。
+   只留开屏那 5 秒，进主页就摘掉 —— 观感零差别，GPU 少一整层。 */
+html:not(.intro-run) .void-backdrop,
+html:not(.intro-run) .void-eclipse { filter: none; }
 
 /* ---------- 盘面雾流（.void-mist） ----------
    贴图里那几缕绕到洞前的物质是死的：无论怎么吞吐，洞里那团云永远不动，
@@ -344,7 +355,8 @@ html.horizon-live .void-core::before { opacity: 0 !important; }
     rgba(150, 192, 226, 0.10) 43%,
     rgba(120, 165, 200, 0.03) 52%,
     rgba(0, 0, 0, 0) 64%);
-  filter: blur(3px);
+  /* v65：这圈本来就是 26%–64% 的长渐变，边缘早糊开了；
+     再挂 blur(3px) 只是在 844×844 上多加一道离屏滤镜，肉眼无差 */
   opacity: clamp(0, calc(var(--eat, 0) * 0.10 + var(--feed, 0) * 0.14 + var(--swallow, 0) * 0.52 + var(--kick, 0) * 0.26 + var(--sear, 0) * 0.20), 1);
   will-change: opacity;
 }
@@ -504,6 +516,22 @@ html.intro-in .void-rail {
 }
 .sound-toggle:focus-visible { outline: 1px solid rgba(169, 211, 232, 0.6); outline-offset: 3px; }
 
+/* v69：自动播放被浏览器拦下时的「待开声」。
+   胶囊极轻地呼吸一下（外扩光晕，不动尺寸），说明「点一下就有声音」；
+   用户第一次点击/按键就会解除，所以这个状态通常只存在一两秒。 */
+.sound-toggle.is-armed {
+  color: var(--text-3);
+  border-color: rgba(169, 211, 232, 0.34);
+  animation: sound-armed 3s var(--ease-soft) infinite;
+}
+@keyframes sound-armed {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(169, 211, 232, 0); }
+  50% { box-shadow: 0 0 0 4px rgba(169, 211, 232, 0.09); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .sound-toggle.is-armed { animation: none; box-shadow: 0 0 0 2px rgba(169, 211, 232, 0.10); }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .sound-toggle.is-on .sound-bars i { animation: none; }
   .sound-toggle.is-on .sound-bars i:nth-child(1) { transform: scaleY(0.55); }
@@ -625,25 +653,27 @@ html.intro-run .dock { opacity: 0; pointer-events: none; }
   from { opacity: 0; transform: translateY(26px); }
   to { opacity: 1; transform: none; }
 }
-/* 大标题不跟着「往上飘一下」，它从下沿被揭起来。
-   一行 60px 的中文整块淡入，读起来像图片加载完；从基线往上揭开，
-   才像幕布拉开 —— 这是首屏唯一一处「有镜头」的入场。
-   节奏要快：慢揭会把切口那一条横线亮上大半秒，看着像字被截断了；
-   0.9 秒走完，配上前面那段淡入，眼睛只记得「刷」地一下。 */
+/* v68：大标题的入场只做「上浮 + 淡入」，不带任何裁剪。
+   v66 用的是 clip-path 横切，v67 换成了羽化遮罩 —— 两者都错在同一个地方：
+   mask-image / clip-path 是主线程「绘制」属性，不是合成属性。首屏此刻正在
+   初始化 WebGL 与星尘，主线程被占住，遮罩的 progress 会停在 0 帧不动：
+   要么整块标题空着，要么只露出字顶最上一小撮笔画 —— 「游」笔画最密，
+   就成了一团糊掉的乱码。opacity 与 transform 走合成器，主线程再忙也照常推进，
+   而且任何一帧上的字形都是完整的，不存在「半个字」。
+   0.86s、快出的缓动，视觉上是「标题落位」，不是「图片加载完」。 */
 @media (prefers-reduced-motion: no-preference) {
   .hero-inner > .hero-slogan {
     animation-name: hero-unveil;
-    animation-duration: 0.9s;
-    animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
-    /* 不要 both：演完就撒手，回到「没有 clip-path」的常态。
-       留着末帧等于给大标题永久挂一层裁剪层，既没用又多一次合成 */
+    animation-duration: 0.86s;
+    animation-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+    /* backwards 而不是 both：演完就撒手，标题回到无动画的常态，
+       免得末帧的 transform 一直压着，后面逐字吸入写不进自己的变换 */
     animation-fill-mode: backwards;
   }
 }
 @keyframes hero-unveil {
-  from { clip-path: inset(0 0 100% 0); transform: translateY(18px); opacity: 0; }
-  34% { opacity: 1; }
-  to { clip-path: inset(-40% -18% -18% -18%); transform: none; opacity: 1; }
+  from { opacity: 0; transform: translateY(24px); }
+  to { opacity: 1; transform: none; }
 }
 /* 一旦进过开屏，这几个子元素的入场动画就收掉：
    它带着 fill:both，会一直把 transform 压在最后一帧上，逐层吸入写不进去 */
@@ -681,10 +711,13 @@ html.intro-run .dock { opacity: 0; pointer-events: none; }
   font-size: clamp(2.2rem, 5.1vw, 4rem);
   font-weight: 500; letter-spacing: 0.012em; line-height: 1.24;
   text-wrap: balance;
-  /* 白 → 微灰的极浅渐变：主体纯白，只在末端轻微沉灰，不做发光 */
-  background-image: linear-gradient(168deg, #ffffff 46%, rgba(255, 255, 255, 0.90) 82%, rgba(255, 255, 255, 0.78) 100%);
-  -webkit-background-clip: text; background-clip: text;
-  -webkit-text-fill-color: transparent; color: transparent;
+  /* v68：不再用 background-clip:text 的渐变字。
+   那点白→微灰（1.0 → 0.78 透明度）在 4rem 的字上肉眼几乎看不出，代价却不小：
+   标题被拆成 13 个 inline-block 逐字块，每个字各带一份渐变 + 一份文字裁剪；
+   一旦这一层被提成合成层（入场动画的 opacity、逐字吸入的 transform 都会提），
+   Chrome 偶尔会把「文字裁剪」丢帧，渐变退化成整块矩形 —— 首字「游」就变成
+   一团白方块，这就是「刚进网站游字乱码」的第二个来源。纯色没有可退化的东西。 */
+  color: #fafbfc;
 }
 .hero-slogan-2 { display: inline; }
 .br-narrow { display: none; }
@@ -1250,6 +1283,15 @@ html.intro-run .dock { opacity: 0; pointer-events: none; }
   z-index: 1;
   overflow: hidden;
   pointer-events: none;
+  /* 洞的退场：整颗（贴图 / 雾 / 视界本体）一起淡，不是拿页面底色去盖。
+     盖的那种写法在底色淡回去时洞会整颗「亮」回来，作品页上永远收不干净 */
+  opacity: calc(1 - var(--hole-out, 0));
+  /* 也不是「关灯」：过场里整颗朝观众涨出去，读成镜头跟着标题穿过视界。
+     --hole-grow 只在潮汐过场里写（自由拖滚动条不放大，否则贴图涨了、
+     星尘画布上那圈环没涨，两层会脱开），倍率与 opening.js 的
+     HOLE_IMPLODE 必须一致 */
+  transform: scale(calc(1 + var(--hole-grow, 0) * 0.32));
+  transform-origin: var(--hx, 50%) var(--hy, 26%);
 }
 /* 分屏吸附下，滚动位移全部由脚本逐帧写入；
    一旦还留着 scroll-behavior:smooth，每一帧都会变成一次独立补间，直接打架 */
@@ -1485,6 +1527,11 @@ html.void-on main { padding-top: 100vh; }
 .scene--work {
   min-height: 100vh;
   min-height: 100svh;
+  /* 洞退场后页面不能是一块死黑：标题后面留一层极淡的冷光。
+     圆心压到页顶以下（22%），页沿本身几乎拿到 0 —— 升页时不会
+     在视口里切出一条「半张图」的硬边 */
+  background:
+    radial-gradient(80% 50% at 50% 22%, rgba(96, 148, 186, 0.05), rgba(96, 148, 186, 0) 70%);
 }
 
 /* 首屏仍是满屏一张封面：标题压在洞口上，由 script.js 整块吞进视界 */
@@ -2302,7 +2349,27 @@ html.intro-in .void-hint { opacity: 0; }
 }
 html.tidal-active .tidal-field { opacity: 1; }
 
+/* 过场一开始，旧星尘画布就让位：script.js 的主循环在潮汐期间整段让开，
+   那张画布会停在被吸走前的一帧 —— 环和尘埃都冻在那里。洞收掉之后，
+   这圈冻住的环会一直浮在作品页标题后面，像贴纸。
+   过场自己的画布从下一帧起接手同一套环与尘埃，160ms 交叉看不出接缝 */
+html.tidal-active .star-canvas {
+  opacity: 0;
+  transition: opacity 0.16s linear;
+}
+
 html.tidal-active { cursor: default; }
+/* v65：过场期间把所有玻璃落成实底。背景整屏在动，
+   backdrop-filter 每帧都要把身后重新采样 + 模糊一遍，换来的只是一条看不见的虚边；
+   这一条在 2.5K/1.5x 上就是每帧几毫秒 */
+html.tidal-active .site-header,
+html.tidal-active header,
+html.tidal-active .dock,
+html.tidal-active .btn-ghost,
+html.tidal-active .hero-pill {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
 /* 过渡期间旧的 veil 层整个退出：洞由作品页自己的底色盖，
    不再让任何全屏遮罩压在作品文字上 */
 html.tidal-active .void-veil { display: none !important; }
@@ -2328,7 +2395,9 @@ html.tidal-returned .scene--hero .hero-inner > * { animation: none !important; }
    否则洞的固定圆盘会一直留在作品标题后面。 */
 html.tidal-active .scene--work {
   z-index: 3;
-  background: rgba(5, 5, 7, var(--works-bg, 0)) !important;
+  background:
+    radial-gradient(80% 50% at 50% 22%, rgba(96, 148, 186, 0.05), rgba(96, 148, 186, 0) 70%),
+    rgba(5, 5, 7, var(--works-bg, 0)) !important;
 }
 /* 作品页当着幕布往下落时，它自己只有一屏高：从作品页往下拖过一段再回滚，
    幕布下沿会露出后面的 FAQ，而首屏是 fixed 的，字会直接压在 FAQ 上。
